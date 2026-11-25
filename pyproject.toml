@@ -12,6 +12,7 @@ dependencies = [
     "nemo>=8.2.1",
     "nemo-toolkit[asr]",
     "openai-whisper>=20250625",
+    "qwen-asr>=0.0.6",
     "torch>=2.0",
     "tqdm>=4.67.1",
     "transformers>=4.40",

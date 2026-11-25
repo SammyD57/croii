@@ -1,8 +1,10 @@
 import argparse
 import sys
+import time
 from pathlib import Path
 
 from .adapters import DEFAULT_MODELS, create_transcriber
+from .benchmarking import append_benchmark_csv, benchmark, synchronize_device
 from .evaluation import DEFAULT_DATASET_DIR, evaluate, load_dataset
 
 
@@ -32,6 +34,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--limit", type=int, help="Transcribe only the first N clips.")
     parser.add_argument("--device", help="Device to use, such as cpu or cuda.")
     parser.add_argument(
+        "--benchmark",
+        action="store_true",
+        help="Measure real-time factor and append timing rows to a CSV report.",
+    )
+    parser.add_argument(
+        "--report",
+        type=Path,
+        default=Path("benchmark-results.csv"),
+        help="CSV report path used with --benchmark (default: benchmark-results.csv).",
+    )
+    parser.add_argument(
         "--temp-dir",
         type=Path,
         default=MODELS_DIR,
@@ -45,6 +58,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.limit is not None and args.limit < 1:
         parser.error("--limit must be positive")
+    if args.benchmark and args.device is None:
+        parser.error("--benchmark requires --device so comparisons use an explicit device")
 
     if args.backend == "nemo":
         if args.nemo_model is not None and args.model not in (None, args.nemo_model):
@@ -62,18 +77,40 @@ def main() -> None:
         raise SystemExit(1) from error
 
     try:
+        model_load_started = time.perf_counter()
         transcriber = create_transcriber(
             args.backend,
             model_name,
             args.device,
             args.temp_dir,
         )
-        result = evaluate(transcriber, samples)
-    except (RuntimeError, ValueError) as error:
+        if args.benchmark:
+            synchronize_device(args.device)
+        model_load_seconds = time.perf_counter() - model_load_started
+        if args.benchmark:
+            result = benchmark(transcriber, samples, model_load_seconds, args.device)
+            append_benchmark_csv(
+                args.report,
+                result,
+                args.backend,
+                args.device,
+                args.dataset_dir,
+            )
+        else:
+            result = evaluate(transcriber, samples)
+    except (OSError, RuntimeError, ValueError) as error:
         print(f"Error: {error}", file=sys.stderr)
         raise SystemExit(1) from error
 
     print(f"{result.model_name} WER: {result.wer:.2%}")
+    if args.benchmark:
+        print(
+            f"Aggregate RTF: {result.aggregate_rtf:.3f}x "
+            f"({result.total_audio_seconds:.1f}s audio / "
+            f"{result.total_inference_seconds:.1f}s inference)"
+        )
+        print(f"Model load time: {result.model_load_seconds:.2f}s")
+        print(f"Benchmark report: {args.report}")
 
 
 if __name__ == "__main__":

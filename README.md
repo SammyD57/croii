@@ -17,6 +17,13 @@ uv run croii --backend transformers --limit 10
 uv run croii --backend transformers --model facebook/wav2vec2-base-960h --limit 10
 ```
 
+Run Qwen3-ASR:
+
+```sh
+uv run croii --backend qwen --limit 10 --device cuda
+uv run croii --backend qwen --model Qwen/Qwen3-ASR-1.7B --limit 10 --device cuda
+```
+
 Run a NeMo ASR model:
 
 ```sh
@@ -26,8 +33,38 @@ uv run croii --backend nemo --model canary --limit 10 --device cpu
 
 Omit `--limit` to evaluate all clips. `--model` selects the model identifier
 for the chosen backend; defaults are `base` for Whisper,
-`facebook/wav2vec2-base-960h` for Transformers, and `parakeet` for NeMo.
+`facebook/wav2vec2-base-960h` for Transformers,
+`Qwen/Qwen3-ASR-1.7B` for Qwen, and `parakeet` for NeMo.
 `--device` can select a device such as `cpu` or `cuda`.
+Qwen3-ASR uses the `qwen-asr` package, automatically detects the device when
+`--device` is omitted, and processes one clip at a time to limit memory use.
+
+## Comparing model speed
+
+Use `--benchmark` to measure how quickly a model processes speech and append
+the results to a CSV report. Real-time factor (RTF) is total audio duration
+divided by transcription time: values above `1` mean faster than real time.
+Per-clip RTF and inference latency are recorded, along with an aggregate RTF
+weighted by audio duration. Model loading is measured separately and excluded
+from inference timings. CUDA work is synchronized around each timed call so
+asynchronous GPU execution is included in latency.
+
+For comparisons, use the same device, dataset, and limit for each model. The
+same first N available clips are selected in metadata order; missing audio is
+skipped. No warm-up is performed, so the first clip is included in timings.
+Clip IDs are included in each report to verify the evaluated sets match.
+Benchmarking requires an explicit `--device`:
+
+```sh
+uv run croii --backend transformers --benchmark --device cpu --limit 100 --report reports/speed.csv
+uv run croii --backend qwen --benchmark --device cpu --limit 100 --report reports/speed.csv
+uv run croii --backend whisper --benchmark --device cpu --limit 100 --report reports/speed.csv
+```
+
+Each invocation appends per-clip rows and a summary row to the report. Choose
+the same report path for all models in a comparison. The summary includes WER
+and model-load time as well as aggregate RTF. Change `--limit` to use a
+different benchmark size, or omit it to process all available clips.
 
 NeMo extracts model weights while loading. The models directory is used for
 temporary files by default, avoiding small `/tmp` filesystems; override it with

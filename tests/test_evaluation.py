@@ -1,10 +1,15 @@
+import csv
+import sys
 import tempfile
+import types
 import unittest
 import warnings
+import wave
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from croii.adapters import DEFAULT_MODELS, create_transcriber
+from croii.benchmarking import CSV_FIELDS, append_benchmark_csv, benchmark
 from croii.evaluation import AudioSample, evaluate, load_dataset, word_error_rate
 
 
@@ -18,6 +23,25 @@ class FakeTranscriber:
     def transcribe(self, audio_path: Path) -> str:
         self.transcribed.append(audio_path)
         return self.output
+
+
+class FakeTorchDevice:
+    def __init__(self, value: str) -> None:
+        self.value = value
+        self.type, _, index = value.partition(":")
+        self.index = int(index) if index else None
+
+    def __str__(self) -> str:
+        return self.value
+
+
+def fake_torch_module() -> types.ModuleType:
+    module = types.ModuleType("torch")
+    module.device = FakeTorchDevice
+    module.float16 = object()
+    module.float32 = object()
+    module.cuda = types.SimpleNamespace(is_available=lambda: False)
+    return module
 
 
 class EvaluationTests(unittest.TestCase):
@@ -88,15 +112,21 @@ class EvaluationTests(unittest.TestCase):
 
     def test_transformers_backend_defaults_to_wav2vec2(self) -> None:
         self.assertEqual(DEFAULT_MODELS["transformers"], "facebook/wav2vec2-base-960h")
+        self.assertEqual(DEFAULT_MODELS["qwen"], "Qwen/Qwen3-ASR-1.7B")
 
     def test_transformers_transcriber_loads_pipeline_and_returns_text(self) -> None:
         audio_path = Path("clip.wav")
         pipeline_instance = Mock(return_value={"text": "recognized words"})
         pipeline_mock = Mock(return_value=pipeline_instance)
+        transformers_module = types.ModuleType("transformers")
+        transformers_module.pipeline = pipeline_mock
+        torch_module = fake_torch_module()
 
         with (
-            patch("transformers.pipeline", pipeline_mock),
-            patch("transformers.pipelines.pipeline", pipeline_mock),
+            patch.dict(
+                sys.modules,
+                {"torch": torch_module, "transformers": transformers_module},
+            ),
         ):
             transcriber = create_transcriber(
                 "transformers",
@@ -109,7 +139,107 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(result, "recognized words")
         self.assertEqual(transcriber.model_name, "Transformers facebook/wav2vec2-base-960h")
         pipeline_mock.assert_called_once()
+        self.assertEqual(
+            pipeline_mock.call_args.kwargs["task"],
+            "automatic-speech-recognition",
+        )
+        self.assertEqual(pipeline_mock.call_args.kwargs["model"], DEFAULT_MODELS["transformers"])
+        self.assertEqual(pipeline_mock.call_args.kwargs["device"].type, "cpu")
         pipeline_instance.assert_called_once_with(str(audio_path))
+
+    def test_qwen_transcriber_loads_model_and_returns_text(self) -> None:
+        audio_path = Path("clip.wav")
+        transcription = types.SimpleNamespace(text="recognized words")
+        model = Mock()
+        model.transcribe.return_value = [transcription]
+        model_class = Mock()
+        model_class.from_pretrained.return_value = model
+        qwen_module = types.ModuleType("qwen_asr")
+        qwen_module.Qwen3ASRModel = model_class
+        torch_module = fake_torch_module()
+
+        with patch.dict(sys.modules, {"qwen_asr": qwen_module, "torch": torch_module}):
+            transcriber = create_transcriber(
+                "qwen",
+                DEFAULT_MODELS["qwen"],
+                "cpu",
+                Path("models"),
+            )
+            result = transcriber.transcribe(audio_path)
+
+        self.assertEqual(result, "recognized words")
+        self.assertEqual(transcriber.model_name, "Qwen Qwen/Qwen3-ASR-1.7B")
+        model_class.from_pretrained.assert_called_once_with(
+            DEFAULT_MODELS["qwen"],
+            dtype=torch_module.float32,
+            device_map="cpu",
+            max_inference_batch_size=1,
+            max_new_tokens=256,
+        )
+        model.transcribe.assert_called_once_with(audio=str(audio_path), language=None)
+
+    def test_benchmark_records_clip_timings_and_aggregate_rtf(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            audio_path = Path(temporary_directory) / "clip.wav"
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\0\0" * 16000)
+
+            sample = AudioSample("clip", audio_path, "hello world")
+            transcriber = FakeTranscriber("hello world")
+            with patch("croii.benchmarking.time.perf_counter", side_effect=[10.0, 10.5]):
+                result = benchmark(
+                    transcriber,
+                    [sample],
+                    model_load_seconds=2.0,
+                    device="cpu",
+                )
+
+        self.assertEqual(result.clips[0].audio_seconds, 1.0)
+        self.assertEqual(result.clips[0].inference_seconds, 0.5)
+        self.assertEqual(result.clips[0].rtf, 2.0)
+        self.assertEqual(result.aggregate_rtf, 2.0)
+        self.assertEqual(result.model_load_seconds, 2.0)
+        self.assertEqual(result.wer, 0)
+
+    def test_benchmark_report_appends_clip_and_summary_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            audio_path = Path(temporary_directory) / "clip.wav"
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\0\0" * 16000)
+
+            sample = AudioSample("clip", audio_path, "hello world")
+            with patch("croii.benchmarking.time.perf_counter", side_effect=[1.0, 1.5]):
+                result = benchmark(
+                    FakeTranscriber("hello world"),
+                    [sample],
+                    model_load_seconds=0.25,
+                    device="cpu",
+                )
+            report_path = Path(temporary_directory) / "report.csv"
+
+            append_benchmark_csv(report_path, result, "test", "cpu", Path(temporary_directory))
+            append_benchmark_csv(report_path, result, "test", "cpu", Path(temporary_directory))
+
+            with report_path.open(encoding="utf-8", newline="") as report:
+                reader = csv.DictReader(report)
+                rows = list(reader)
+
+        self.assertEqual(tuple(reader.fieldnames or ()), CSV_FIELDS)
+        self.assertEqual(
+            [row["row_type"] for row in rows],
+            ["clip", "summary", "clip", "summary"],
+        )
+        self.assertEqual(rows[0]["clip_id"], "clip")
+        self.assertEqual(rows[0]["warmup_clips"], "0")
+        self.assertEqual(rows[1]["aggregate_rtf"], "2.0")
+        self.assertEqual(rows[1]["model_load_seconds"], "0.25")
+        self.assertNotEqual(rows[0]["run_id"], rows[2]["run_id"])
 
 
 if __name__ == "__main__":

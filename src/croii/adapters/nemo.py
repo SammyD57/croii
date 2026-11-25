@@ -19,12 +19,12 @@ def nemo_hypothesis_text(output: object) -> str:
 
 class NemoTranscriber:
     def __init__(self, model_name: str, device: str | None, temp_dir: Path) -> None:
-        import nemo.collections.asr as nemo_asr
-        from nemo.utils import logging as nemo_logging
-
         if model_name not in NEMO_MODELS:
             available = ", ".join(NEMO_MODELS)
             raise ValueError(f"Unknown NeMo model {model_name!r}; choose from: {available}")
+
+        import nemo.collections.asr as nemo_asr
+        from nemo.utils import logging as nemo_logging
 
         model_path = MODELS_DIR / NEMO_MODELS[model_name]
         if not model_path.is_file():
