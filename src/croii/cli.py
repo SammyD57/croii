@@ -1,0 +1,80 @@
+import argparse
+import sys
+from pathlib import Path
+
+from .adapters import DEFAULT_MODELS, create_transcriber
+from .evaluation import DEFAULT_DATASET_DIR, evaluate, load_dataset
+
+
+MODELS_DIR = Path(__file__).resolve().parents[1] / "models"
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Measure ASR word error rate on LJSpeech.")
+    parser.add_argument(
+        "--backend",
+        choices=tuple(DEFAULT_MODELS),
+        default="whisper",
+        help="ASR library to use (default: whisper).",
+    )
+    parser.add_argument("--model", help="Model name or identifier for the selected backend.")
+    parser.add_argument(
+        "--nemo-model",
+        choices=("parakeet", "canary"),
+        help="Legacy NeMo model selector; prefer --model.",
+    )
+    parser.add_argument(
+        "--dataset-dir",
+        type=Path,
+        default=DEFAULT_DATASET_DIR,
+        help="LJSpeech directory containing metadata.csv and wavs/.",
+    )
+    parser.add_argument("--limit", type=int, help="Transcribe only the first N clips.")
+    parser.add_argument("--device", help="Device to use, such as cpu or cuda.")
+    parser.add_argument(
+        "--temp-dir",
+        type=Path,
+        default=MODELS_DIR,
+        help="Directory for NeMo model extraction (default: models directory).",
+    )
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+    if args.limit is not None and args.limit < 1:
+        parser.error("--limit must be positive")
+
+    if args.backend == "nemo":
+        if args.nemo_model is not None and args.model not in (None, args.nemo_model):
+            parser.error("--model and --nemo-model must select the same NeMo model")
+        model_name = args.nemo_model or args.model or DEFAULT_MODELS["nemo"]
+    else:
+        if args.nemo_model is not None:
+            parser.error("--nemo-model requires --backend nemo")
+        model_name = args.model or DEFAULT_MODELS[args.backend]
+
+    try:
+        samples = load_dataset(args.dataset_dir, args.limit)
+    except (FileNotFoundError, ValueError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(1) from error
+
+    try:
+        transcriber = create_transcriber(
+            args.backend,
+            model_name,
+            args.device,
+            args.temp_dir,
+        )
+        result = evaluate(transcriber, samples)
+    except (RuntimeError, ValueError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(1) from error
+
+    print(f"{result.model_name} WER: {result.wer:.2%}")
+
+
+if __name__ == "__main__":
+    main()
