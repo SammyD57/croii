@@ -66,6 +66,19 @@ the same report path for all models in a comparison. The summary includes WER
 and model-load time as well as aggregate RTF. Change `--limit` to use a
 different benchmark size, or omit it to process all available clips.
 
+Add `--noise-test` to include a clean baseline and three deterministic
+Gaussian-noise conditions for every clip:
+
+```sh
+uv run croii --benchmark --noise-test --device cpu --limit 100 --report reports/noise.csv
+```
+
+Noise strength is specified as signal-to-noise ratio (SNR): 20 dB is light
+noise, 10 dB is moderate, and 0 dB is strong. The CSV's `noise_snr_db` column
+is empty for the clean baseline and contains the SNR for each noisy clip and
+summary row. Noise testing requires 16-bit PCM WAV files. Benchmark reports
+created before the `noise_snr_db` column was added need a new report path.
+
 NeMo extracts model weights while loading. The models directory is used for
 temporary files by default, avoiding small `/tmp` filesystems; override it with
 `--temp-dir` if needed. The previous `--nemo-model` option remains supported

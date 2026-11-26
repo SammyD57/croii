@@ -1,15 +1,25 @@
 import csv
+import io
+import math
+import struct
 import sys
 import tempfile
 import types
 import unittest
 import warnings
 import wave
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from croii.adapters import DEFAULT_MODELS, create_transcriber
-from croii.benchmarking import CSV_FIELDS, append_benchmark_csv, benchmark
+from croii.cli import main
+from croii.benchmarking import (
+    CSV_FIELDS,
+    add_white_noise,
+    append_benchmark_csv,
+    benchmark,
+)
 from croii.evaluation import AudioSample, evaluate, load_dataset, word_error_rate
 
 
@@ -204,6 +214,44 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(result.model_load_seconds, 2.0)
         self.assertEqual(result.wer, 0)
 
+    def test_add_white_noise_uses_requested_snr_and_is_reproducible(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            audio_path = Path(temporary_directory) / "clip.wav"
+            noisy_path = Path(temporary_directory) / "noisy.wav"
+            repeated_path = Path(temporary_directory) / "repeated.wav"
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\xe8\x03" * 4000)
+
+            add_white_noise(audio_path, noisy_path, snr_db=20)
+            add_white_noise(audio_path, repeated_path, snr_db=20)
+
+            with wave.open(str(audio_path), "rb") as clean, wave.open(
+                str(noisy_path), "rb"
+            ) as noisy, wave.open(str(repeated_path), "rb") as repeated:
+                clean_frames = clean.readframes(clean.getnframes())
+                noisy_frames = noisy.readframes(noisy.getnframes())
+                repeated_frames = repeated.readframes(repeated.getnframes())
+
+        self.assertNotEqual(clean_frames, noisy_frames)
+        self.assertEqual(noisy_frames, repeated_frames)
+        clean_samples = [sample[0] for sample in struct.iter_unpack("<h", clean_frames)]
+        noisy_samples = [sample[0] for sample in struct.iter_unpack("<h", noisy_frames)]
+        signal_rms = math.sqrt(
+            sum(sample * sample for sample in clean_samples) / len(clean_samples)
+        )
+        noise_rms = (
+            sum(
+                (noisy - clean) ** 2
+                for clean, noisy in zip(clean_samples, noisy_samples, strict=True)
+            )
+            / len(clean_samples)
+        ) ** 0.5
+        measured_snr_db = 20 * math.log10(signal_rms / noise_rms)
+        self.assertAlmostEqual(measured_snr_db, 20, delta=1)
+
     def test_benchmark_report_appends_clip_and_summary_rows(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             audio_path = Path(temporary_directory) / "clip.wav"
@@ -240,6 +288,92 @@ class EvaluationTests(unittest.TestCase):
         self.assertEqual(rows[1]["aggregate_rtf"], "2.0")
         self.assertEqual(rows[1]["model_load_seconds"], "0.25")
         self.assertNotEqual(rows[0]["run_id"], rows[2]["run_id"])
+
+    def test_benchmark_report_records_noise_snr(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            audio_path = Path(temporary_directory) / "clip.wav"
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\0\0" * 16000)
+
+            with patch("croii.benchmarking.time.perf_counter", side_effect=[1.0, 1.5]):
+                result = benchmark(
+                    FakeTranscriber("hello world"),
+                    [AudioSample("clip", audio_path, "hello world")],
+                    model_load_seconds=0.25,
+                    device="cpu",
+                    noise_snr_db=10,
+                )
+            report_path = Path(temporary_directory) / "report.csv"
+            append_benchmark_csv(
+                report_path,
+                result,
+                "test",
+                "cpu",
+                Path(temporary_directory),
+                run_id="run",
+            )
+
+            with report_path.open(encoding="utf-8", newline="") as report:
+                reader = csv.DictReader(report)
+                rows = list(reader)
+
+        self.assertEqual(rows[0]["noise_snr_db"], "10")
+        self.assertEqual(rows[1]["noise_snr_db"], "10")
+
+    def test_noise_test_records_clean_and_three_noisy_conditions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            dataset_dir = Path(temporary_directory) / "dataset"
+            wavs_dir = dataset_dir / "wavs"
+            wavs_dir.mkdir(parents=True)
+            audio_path = wavs_dir / "clip.wav"
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\xe8\x03" * 16000)
+            (dataset_dir / "metadata.csv").write_text(
+                "clip|unused|hello world\n",
+                encoding="utf-8",
+            )
+            report_path = Path(temporary_directory) / "report.csv"
+            transcriber = FakeTranscriber("hello world")
+            arguments = [
+                "croii",
+                "--benchmark",
+                "--noise-test",
+                "--device",
+                "cpu",
+                "--dataset-dir",
+                str(dataset_dir),
+                "--report",
+                str(report_path),
+            ]
+
+            with (
+                patch.object(sys, "argv", arguments),
+                patch("croii.cli.create_transcriber", return_value=transcriber),
+                redirect_stdout(io.StringIO()),
+            ):
+                main()
+
+            with report_path.open(encoding="utf-8", newline="") as report:
+                rows = list(csv.DictReader(report))
+
+        self.assertEqual(
+            [row["noise_snr_db"] for row in rows],
+            ["", "", "20", "20", "10", "10", "0", "0"],
+        )
+        self.assertEqual(
+            [row["row_type"] for row in rows],
+            ["clip", "summary"] * 4,
+        )
+        self.assertEqual(len({row["run_id"] for row in rows}), 1)
+        self.assertEqual(len(transcriber.transcribed), 4)
+        self.assertEqual(transcriber.transcribed[0], audio_path)
+        self.assertTrue(all(path != audio_path for path in transcriber.transcribed[1:]))
 
 
 if __name__ == "__main__":
