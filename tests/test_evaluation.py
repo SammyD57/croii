@@ -1,6 +1,9 @@
+import base64
 import csv
+import gzip
 import io
 import math
+import os
 import struct
 import sys
 import tempfile
@@ -18,9 +21,11 @@ from croii.benchmarking import (
     CSV_FIELDS,
     add_white_noise,
     append_benchmark_csv,
+    audio_duration_seconds,
     benchmark,
 )
 from croii.evaluation import AudioSample, evaluate, load_dataset, word_error_rate
+from croii.rtf import estimate_rtf, main as rtf_main
 
 
 class FakeTranscriber:
@@ -188,6 +193,115 @@ class EvaluationTests(unittest.TestCase):
         )
         model.transcribe.assert_called_once_with(audio=str(audio_path), language=None)
 
+    def test_lex_transcriber_resamples_and_returns_decoded_transcript(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            audio_path = Path(temporary_directory) / "clip.wav"
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(22050)
+                audio.writeframes(b"\xe8\x03" * 22050)
+
+            lex_client = Mock(
+                return_value={
+                    "inputTranscript": base64.b64encode(
+                        gzip.compress(b"recognized words")
+                    ).decode("ascii")
+                }
+            )
+            boto3_module = types.ModuleType("boto3")
+            boto3_module.client = Mock(
+                return_value=types.SimpleNamespace(recognize_utterance=lex_client)
+            )
+            environment = {
+                "AWS_LEX_BOT_ID": "bot-id-1234",
+                "AWS_LEX_BOT_ALIAS_ID": "alias-id",
+                "AWS_LEX_LOCALE_ID": "en_US",
+            }
+
+            with (
+                patch.dict(os.environ, environment),
+                patch.dict(sys.modules, {"boto3": boto3_module}),
+            ):
+                transcriber = create_transcriber(
+                    "lex",
+                    DEFAULT_MODELS["lex"],
+                    None,
+                    Path("models"),
+                )
+                result = transcriber.transcribe(audio_path)
+
+        self.assertEqual(result, "recognized words")
+        self.assertEqual(transcriber.model_name, "AWS Lex V2 bot-id-1234/alias-id/en_US")
+        boto3_module.client.assert_called_once_with("lexv2-runtime")
+        call = lex_client.call_args.kwargs
+        self.assertEqual(call["botId"], "bot-id-1234")
+        self.assertEqual(call["botAliasId"], "alias-id")
+        self.assertEqual(call["localeId"], "en_US")
+        self.assertEqual(call["requestContentType"], "audio/l16; rate=16000; channels=1")
+        self.assertEqual(call["responseContentType"], "text/plain; charset=utf-8")
+        self.assertEqual(len(call["inputStream"]), 16000 * 2)
+        self.assertGreaterEqual(len(call["sessionId"]), 2)
+
+    def test_lex_transcriber_requires_bot_environment(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            with self.assertRaisesRegex(
+                RuntimeError,
+                "AWS_LEX_BOT_ID, AWS_LEX_BOT_ALIAS_ID, AWS_LEX_LOCALE_ID",
+            ):
+                create_transcriber("lex", DEFAULT_MODELS["lex"], None, Path("models"))
+
+    def test_lex_backend_runs_from_cli(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            dataset_dir = Path(temporary_directory)
+            wavs_dir = dataset_dir / "wavs"
+            wavs_dir.mkdir()
+            with wave.open(str(wavs_dir / "clip.wav"), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\0\0" * 16000)
+            (dataset_dir / "metadata.csv").write_text(
+                "clip|unused|recognized words\n",
+                encoding="utf-8",
+            )
+
+            lex_client = Mock(
+                return_value={
+                    "inputTranscript": base64.b64encode(
+                        gzip.compress(b"recognized words")
+                    ).decode("ascii")
+                }
+            )
+            boto3_module = types.ModuleType("boto3")
+            boto3_module.client = Mock(
+                return_value=types.SimpleNamespace(recognize_utterance=lex_client)
+            )
+            environment = {
+                "AWS_LEX_BOT_ID": "bot-id-1234",
+                "AWS_LEX_BOT_ALIAS_ID": "alias-id",
+                "AWS_LEX_LOCALE_ID": "en_US",
+            }
+            arguments = [
+                "croii",
+                "--backend",
+                "lex",
+                "--dataset-dir",
+                str(dataset_dir),
+                "--limit",
+                "1",
+            ]
+
+            with (
+                patch.object(sys, "argv", arguments),
+                patch.dict(os.environ, environment),
+                patch.dict(sys.modules, {"boto3": boto3_module}),
+                redirect_stdout(io.StringIO()),
+            ):
+                main()
+
+        self.assertEqual(lex_client.call_count, 1)
+
     def test_benchmark_records_clip_timings_and_aggregate_rtf(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             audio_path = Path(temporary_directory) / "clip.wav"
@@ -209,10 +323,165 @@ class EvaluationTests(unittest.TestCase):
 
         self.assertEqual(result.clips[0].audio_seconds, 1.0)
         self.assertEqual(result.clips[0].inference_seconds, 0.5)
-        self.assertEqual(result.clips[0].rtf, 2.0)
-        self.assertEqual(result.aggregate_rtf, 2.0)
+        self.assertEqual(result.clips[0].rtf, 0.5)
+        self.assertEqual(result.aggregate_rtf, 0.5)
         self.assertEqual(result.model_load_seconds, 2.0)
         self.assertEqual(result.wer, 0)
+
+    def test_benchmark_cli_reports_subunit_rtf_for_faster_than_real_time(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            dataset_dir = Path(temporary_directory) / "dataset"
+            wavs_dir = dataset_dir / "wavs"
+            wavs_dir.mkdir(parents=True)
+            with wave.open(str(wavs_dir / "clip.wav"), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\0\0" * 16000)
+            (dataset_dir / "metadata.csv").write_text(
+                "clip|unused|hello world\n",
+                encoding="utf-8",
+            )
+            arguments = [
+                "croii",
+                "--benchmark",
+                "--device",
+                "cpu",
+                "--dataset-dir",
+                str(dataset_dir),
+                "--report",
+                str(Path(temporary_directory) / "report.csv"),
+            ]
+            output = io.StringIO()
+
+            with (
+                patch.object(sys, "argv", arguments),
+                patch(
+                    "croii.cli.create_transcriber",
+                    return_value=FakeTranscriber("hello world"),
+                ),
+                patch(
+                    "croii.benchmarking.time.perf_counter",
+                    side_effect=[1.0, 1.1, 10.0, 10.5],
+                ),
+                redirect_stdout(output),
+            ):
+                main()
+
+        self.assertIn("Aggregate RTF: 0.500x", output.getvalue())
+
+    def test_rtf_estimate_stops_at_target_duration_and_clip_cap(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            audio_path = Path(temporary_directory) / "clip.wav"
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\0\0" * 16000)
+            samples = [
+                AudioSample(f"clip-{index}", audio_path, "hello")
+                for index in range(100)
+            ]
+            transcriber = FakeTranscriber("hello")
+
+            with patch(
+                "croii.rtf.time.perf_counter",
+                side_effect=[value for _ in range(3) for value in (1.0, 1.5)],
+            ):
+                result = estimate_rtf(
+                    transcriber,
+                    samples,
+                    device="cpu",
+                    target_audio_seconds=2.5,
+                )
+
+        self.assertEqual(result.clip_count, 3)
+        self.assertEqual(result.audio_seconds, 3.0)
+        self.assertEqual(result.inference_seconds, 1.5)
+        self.assertEqual(result.rtf, 0.5)
+        self.assertEqual(len(transcriber.transcribed), 3)
+
+    def test_rtf_estimate_never_processes_more_than_ten_clips(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            audio_path = Path(temporary_directory) / "clip.wav"
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\0\0" * 16000)
+            samples = [
+                AudioSample(f"clip-{index}", audio_path, "hello")
+                for index in range(100)
+            ]
+            transcriber = FakeTranscriber("hello")
+
+            with patch(
+                "croii.rtf.time.perf_counter",
+                side_effect=[value for _ in range(10) for value in (1.0, 1.5)],
+            ):
+                result = estimate_rtf(
+                    transcriber,
+                    samples,
+                    device="cpu",
+                    target_audio_seconds=1000,
+                )
+
+        self.assertEqual(result.clip_count, 10)
+        self.assertEqual(len(transcriber.transcribed), 10)
+
+    def test_rtf_cli_reports_estimate_without_evaluating_wer(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            dataset_dir = Path(temporary_directory)
+            wavs_dir = dataset_dir / "wavs"
+            wavs_dir.mkdir()
+            with wave.open(str(wavs_dir / "clip.wav"), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+                audio.writeframes(b"\0\0" * 16000)
+            (dataset_dir / "metadata.csv").write_text(
+                "clip|unused|hello world\n",
+                encoding="utf-8",
+            )
+            arguments = [
+                "croii-rtf",
+                "--device",
+                "cpu",
+                "--dataset-dir",
+                str(dataset_dir),
+                "--sample-audio-seconds",
+                "1",
+            ]
+            output = io.StringIO()
+
+            with (
+                patch.object(sys, "argv", arguments),
+                patch(
+                    "croii.rtf.create_transcriber",
+                    return_value=FakeTranscriber("hello world"),
+                ),
+                patch(
+                    "croii.rtf.time.perf_counter",
+                    side_effect=[1.0, 1.1, 10.0, 10.5],
+                ),
+                redirect_stdout(output),
+            ):
+                rtf_main()
+
+        self.assertIn("estimated RTF: 0.500x", output.getvalue())
+        self.assertIn("Processed 1.0s of audio in 0.5s across 1 clips.", output.getvalue())
+        self.assertNotIn("WER", output.getvalue())
+
+    def test_audio_duration_rejects_empty_wav(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            audio_path = Path(temporary_directory) / "empty.wav"
+            with wave.open(str(audio_path), "wb") as audio:
+                audio.setnchannels(1)
+                audio.setsampwidth(2)
+                audio.setframerate(16000)
+
+            with self.assertRaisesRegex(ValueError, "Audio contains no frames"):
+                audio_duration_seconds(audio_path)
 
     def test_add_white_noise_uses_requested_snr_and_is_reproducible(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -285,7 +554,7 @@ class EvaluationTests(unittest.TestCase):
         )
         self.assertEqual(rows[0]["clip_id"], "clip")
         self.assertEqual(rows[0]["warmup_clips"], "0")
-        self.assertEqual(rows[1]["aggregate_rtf"], "2.0")
+        self.assertEqual(rows[1]["aggregate_rtf"], "0.5")
         self.assertEqual(rows[1]["model_load_seconds"], "0.25")
         self.assertNotEqual(rows[0]["run_id"], rows[2]["run_id"])
 

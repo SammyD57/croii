@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Callable
 
 from .base import Transcriber
+from .lex import LexTranscriber
 from .nemo import NemoTranscriber
 from .qwen import QwenTranscriber
 from .transformers import TransformersTranscriber
@@ -13,6 +14,7 @@ DEFAULT_MODELS = {
     "nemo": "parakeet",
     "transformers": "facebook/wav2vec2-base-960h",
     "qwen": "Qwen/Qwen3-ASR-1.7B",
+    "lex": "AWS Lex V2",
 }
 
 BackendFactory = Callable[[str, str | None, Path], Transcriber]
@@ -34,11 +36,17 @@ def _create_qwen(model: str, device: str | None, _: Path) -> Transcriber:
     return QwenTranscriber(model, device)
 
 
+def _create_lex(_: str, _device: str | None, _temp_dir: Path) -> Transcriber:
+    del _device, _temp_dir
+    return LexTranscriber()
+
+
 BACKENDS: dict[str, BackendFactory] = {
     "whisper": _create_whisper,
     "nemo": _create_nemo,
     "transformers": _create_transformers,
     "qwen": _create_qwen,
+    "lex": _create_lex,
 }
 
 

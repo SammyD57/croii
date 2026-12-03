@@ -49,7 +49,7 @@ class ClipTiming:
 
     @property
     def rtf(self) -> float:
-        return self.audio_seconds / self.inference_seconds
+        return self.inference_seconds / self.audio_seconds
 
 
 @dataclass(frozen=True)
@@ -70,7 +70,7 @@ class BenchmarkResult:
 
     @property
     def aggregate_rtf(self) -> float:
-        return self.total_audio_seconds / self.total_inference_seconds
+        return self.total_inference_seconds / self.total_audio_seconds
 
 
 def audio_duration_seconds(audio_path: Path) -> float:
@@ -79,7 +79,10 @@ def audio_duration_seconds(audio_path: Path) -> float:
             frame_rate = audio.getframerate()
             if frame_rate <= 0:
                 raise ValueError(f"Invalid audio frame rate in {audio_path}")
-            return audio.getnframes() / frame_rate
+            duration = audio.getnframes() / frame_rate
+            if duration <= 0:
+                raise ValueError(f"Audio contains no frames: {audio_path}")
+            return duration
     except (OSError, wave.Error) as error:
         raise ValueError(f"Could not read WAV duration for {audio_path}: {error}") from error
 

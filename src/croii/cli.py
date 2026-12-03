@@ -42,7 +42,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--benchmark",
         action="store_true",
-        help="Measure real-time factor and append timing rows to a CSV report.",
+        help=(
+            "Measure real-time factor (RTF < 1 is faster than real time) "
+            "and append timings to CSV."
+        ),
     )
     parser.add_argument(
         "--noise-test",
@@ -64,6 +67,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def resolve_model_name(args: argparse.Namespace, parser: argparse.ArgumentParser) -> str:
+    if args.backend == "nemo":
+        if args.nemo_model is not None and args.model not in (None, args.nemo_model):
+            parser.error("--model and --nemo-model must select the same NeMo model")
+        model_name = args.nemo_model or args.model or DEFAULT_MODELS["nemo"]
+    elif args.backend == "lex":
+        if args.model is not None:
+            parser.error("AWS Lex bot configuration is read from AWS_LEX_* environment variables")
+        if args.nemo_model is not None:
+            parser.error("--nemo-model requires --backend nemo")
+        model_name = DEFAULT_MODELS["lex"]
+    else:
+        if args.nemo_model is not None:
+            parser.error("--nemo-model requires --backend nemo")
+        return args.model or DEFAULT_MODELS[args.backend]
+    return model_name
+
+
 def main() -> None:
     parser = build_parser()
     args = parser.parse_args()
@@ -74,15 +95,7 @@ def main() -> None:
     if args.noise_test and not args.benchmark:
         parser.error("--noise-test requires --benchmark")
 
-    if args.backend == "nemo":
-        if args.nemo_model is not None and args.model not in (None, args.nemo_model):
-            parser.error("--model and --nemo-model must select the same NeMo model")
-        model_name = args.nemo_model or args.model or DEFAULT_MODELS["nemo"]
-    else:
-        if args.nemo_model is not None:
-            parser.error("--nemo-model requires --backend nemo")
-        model_name = args.model or DEFAULT_MODELS[args.backend]
-
+    model_name = resolve_model_name(args, parser)
     try:
         samples = load_dataset(args.dataset_dir, args.limit)
     except (FileNotFoundError, ValueError) as error:

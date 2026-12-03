@@ -31,23 +31,57 @@ uv run croii --backend nemo --model parakeet --limit 10 --device cpu
 uv run croii --backend nemo --model canary --limit 10 --device cpu
 ```
 
+Run speech recognition through an Amazon Lex V2 bot:
+
+```sh
+export AWS_LEX_BOT_ID=your-bot-id
+export AWS_LEX_BOT_ALIAS_ID=your-bot-alias-id
+export AWS_LEX_LOCALE_ID=en_US
+uv run croii --backend lex --limit 10
+```
+
+The Lex backend uses the standard AWS SDK credential and region configuration.
+It sends each clip as 16 kHz, mono, 16-bit PCM and uses Lex's recognized input
+transcript for WER scoring; the bot's intent response is not used. WAV clips
+must be mono, 16-bit PCM. The backend resamples audio to 16 kHz when needed.
+Each clip uses a fresh Lex session. For speed benchmarks, pass `--device cpu`
+as the required device label; Lex runs remotely and does not use a local device.
+
 Omit `--limit` to evaluate all clips. `--model` selects the model identifier
 for the chosen backend; defaults are `base` for Whisper,
 `facebook/wav2vec2-base-960h` for Transformers,
-`Qwen/Qwen3-ASR-1.7B` for Qwen, and `parakeet` for NeMo.
+`Qwen/Qwen3-ASR-1.7B` for Qwen, and `parakeet` for NeMo. AWS Lex uses the
+bot settings above instead of `--model`.
 `--device` can select a device such as `cpu` or `cuda`.
 Qwen3-ASR uses the `qwen-asr` package, automatically detects the device when
 `--device` is omitted, and processes one clip at a time to limit memory use.
 
+## Quick RTF estimate
+
+Use the separate `croii-rtf` command for a quick real-time-factor estimate
+without running a full evaluation or creating a benchmark report. It samples
+until it has processed about 30 seconds of audio, stopping after at most 10
+clips, so you do not need to choose a clip count:
+
+```sh
+uv run croii-rtf --backend whisper --model base --device cpu
+uv run croii-rtf --backend qwen --device cuda
+```
+
+The command reports RTF, sampled audio duration, inference time, and model-load
+time. Model loading is excluded from RTF. Adjust the target audio duration with
+`--sample-audio-seconds` if needed.
+
 ## Comparing model speed
 
 Use `--benchmark` to measure how quickly a model processes speech and append
-the results to a CSV report. Real-time factor (RTF) is total audio duration
-divided by transcription time: values above `1` mean faster than real time.
-Per-clip RTF and inference latency are recorded, along with an aggregate RTF
-weighted by audio duration. Model loading is measured separately and excluded
-from inference timings. CUDA work is synchronized around each timed call so
-asynchronous GPU execution is included in latency.
+the results to a CSV report. Real-time factor (RTF) is inference time divided
+by audio duration: values below `1` mean faster than real time, while values
+above `1` mean slower. Per-clip RTF and inference latency are recorded, along
+with an aggregate RTF calculated from total inference and audio durations.
+Model loading is measured separately and excluded from inference timings. CUDA
+work is synchronized around each timed call so asynchronous GPU execution is
+included in latency.
 
 For comparisons, use the same device, dataset, and limit for each model. The
 same first N available clips are selected in metadata order; missing audio is
