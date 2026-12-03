@@ -9,4 +9,5 @@ wheels/
 /src/models/
 # Virtual environments
 .venv
+.env
 reports/

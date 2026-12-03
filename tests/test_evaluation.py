@@ -244,12 +244,81 @@ class EvaluationTests(unittest.TestCase):
         self.assertGreaterEqual(len(call["sessionId"]), 2)
 
     def test_lex_transcriber_requires_bot_environment(self) -> None:
-        with patch.dict(os.environ, {}, clear=True):
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("croii.adapters.lex.load_dotenv"),
+        ):
             with self.assertRaisesRegex(
                 RuntimeError,
                 "AWS_LEX_BOT_ID, AWS_LEX_BOT_ALIAS_ID, AWS_LEX_LOCALE_ID",
             ):
                 create_transcriber("lex", DEFAULT_MODELS["lex"], None, Path("models"))
+
+    def test_lex_transcriber_loads_dotenv_and_respects_existing_environment(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            Path(temporary_directory, ".env").write_text(
+                "AWS_LEX_BOT_ID=file-bot\n"
+                "AWS_LEX_BOT_ALIAS_ID=file-alias\n"
+                "AWS_LEX_LOCALE_ID=en_US\n",
+                encoding="utf-8",
+            )
+            boto3_module = types.ModuleType("boto3")
+            boto3_module.client = Mock(return_value=Mock())
+            with (
+                patch.dict(os.environ, {"AWS_LEX_BOT_ID": "environment-bot"}, clear=True),
+                patch.dict(sys.modules, {"boto3": boto3_module}),
+                patch(
+                    "croii.adapters.lex.Path.cwd",
+                    return_value=Path(temporary_directory),
+                ),
+            ):
+                transcriber = create_transcriber(
+                    "lex",
+                    DEFAULT_MODELS["lex"],
+                    None,
+                    Path("models"),
+                )
+
+        self.assertEqual(
+            transcriber.model_name,
+            "AWS Lex V2 environment-bot/file-alias/en_US",
+        )
+
+    def test_lex_transcriber_loads_dotenv_from_package_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            temporary_path = Path(temporary_directory)
+            package_directory = temporary_path / "src" / "croii"
+            package_directory.mkdir(parents=True)
+            (package_directory / ".env").write_text(
+                "AWS_LEX_BOT_ID=package-bot\n"
+                "AWS_LEX_BOT_ALIAS_ID=package-alias\n"
+                "AWS_LEX_LOCALE_ID=en_US\n",
+                encoding="utf-8",
+            )
+            working_directory = temporary_path / "working"
+            working_directory.mkdir()
+            boto3_module = types.ModuleType("boto3")
+            boto3_module.client = Mock(return_value=Mock())
+            with (
+                patch.dict(os.environ, {}, clear=True),
+                patch.dict(sys.modules, {"boto3": boto3_module}),
+                patch("croii.adapters.lex.Path.cwd", return_value=working_directory),
+                patch(
+                    "croii.adapters.lex.__file__",
+                    str(package_directory / "adapters" / "lex.py"),
+                ),
+            ):
+                transcriber = create_transcriber(
+                    "lex",
+                    DEFAULT_MODELS["lex"],
+                    None,
+                    Path("models"),
+                )
+
+        self.assertEqual(
+            transcriber.model_name,
+            "AWS Lex V2 package-bot/package-alias/en_US",
+        )
 
     def test_lex_backend_runs_from_cli(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

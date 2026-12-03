@@ -34,13 +34,18 @@ uv run croii --backend nemo --model canary --limit 10 --device cpu
 Run speech recognition through an Amazon Lex V2 bot:
 
 ```sh
-export AWS_LEX_BOT_ID=your-bot-id
-export AWS_LEX_BOT_ALIAS_ID=your-bot-alias-id
-export AWS_LEX_LOCALE_ID=en_US
+cp .env.example .env
+# Set your bot ID, bot alias ID, and locale in .env
 uv run croii --backend lex --limit 10
 ```
 
-The Lex backend uses the standard AWS SDK credential and region configuration.
+The Lex backend loads `AWS_LEX_BOT_ID`, `AWS_LEX_BOT_ALIAS_ID`, and
+`AWS_LEX_LOCALE_ID` from `.env` in the current working directory or the
+`src/croii/` package directory. Keep your `.env` private; it is excluded from
+Git. Add `AWS_DEFAULT_REGION=your-region` to `.env`, using the AWS region where
+your Lex bot is deployed. AWS credentials continue to use the standard AWS SDK
+configuration.
+
 It sends each clip as 16 kHz, mono, 16-bit PCM and uses Lex's recognized input
 transcript for WER scoring; the bot's intent response is not used. WAV clips
 must be mono, 16-bit PCM. The backend resamples audio to 16 kHz when needed.

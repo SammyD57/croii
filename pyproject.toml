@@ -12,6 +12,7 @@ dependencies = [
     "lightning>=2.6.6",
     "nemo-toolkit[asr]",
     "openai-whisper>=20250625",
+    "python-dotenv>=1.0",
     "qwen-asr>=0.0.6",
     "torch>=2.0",
     "tqdm>=4.67.1",

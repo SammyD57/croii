@@ -8,6 +8,8 @@ import zlib
 from pathlib import Path
 from uuid import uuid4
 
+from dotenv import load_dotenv
+
 
 LEX_SAMPLE_RATE = 16000
 LEX_REQUEST_CONTENT_TYPE = "audio/l16; rate=16000; channels=1"
@@ -64,6 +66,12 @@ def _decode_transcript(value: object) -> str:
 
 class LexTranscriber:
     def __init__(self) -> None:
+        dotenv_paths = (
+            Path.cwd() / ".env",
+            Path(__file__).resolve().parents[1] / ".env",
+        )
+        for dotenv_path in dict.fromkeys(dotenv_paths):
+            load_dotenv(dotenv_path)
         configuration = {
             "AWS_LEX_BOT_ID": os.environ.get("AWS_LEX_BOT_ID"),
             "AWS_LEX_BOT_ALIAS_ID": os.environ.get("AWS_LEX_BOT_ALIAS_ID"),
